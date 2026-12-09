@@ -1,0 +1,34 @@
+# Build output directories
+**/.vs/
+**/ARM64/
+**/x64/
+**/Win32/
+**/Debug/
+**/Release/
+**/obj/
+**/bin/
+**/ipch/
+
+# Visual Studio per-user state
+*.user
+*.suo
+*.VC.db
+*.opendb
+*.sdf
+
+# Compiler/linker outputs and logs
+*.obj
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.pch
+*.recipe
+*.tlog
+*.lastbuildstate
+*.log
+
+# Runtime storage/test data
+*.dat

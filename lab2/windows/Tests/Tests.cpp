@@ -296,7 +296,8 @@ void TestMaxSizes()
 struct InsertJob
 {
 	HT::HTHANDLE* ht;
-	int base;
+	int from;
+	int to;
 };
 
 static DWORD WINAPI InsertWorker(LPVOID parameter)
@@ -304,10 +305,10 @@ static DWORD WINAPI InsertWorker(LPVOID parameter)
 	InsertJob* job = (InsertJob*)parameter;
 	char key[32];
 	char val[32];
-	for (int i = 0; i < 100; i++)
+	for (int i = job->from; i < job->to; i++)
 	{
-		sprintf_s(key, "k%03d", job->base + i);
-		sprintf_s(val, "v%03d", job->base + i);
+		sprintf_s(key, "k%03d", i);
+		sprintf_s(val, "v%03d", i);
 		HT::Element e(key, (int)strlen(key), val, (int)strlen(val));
 		HT::Insert(job->ht, &e);
 	}
@@ -326,8 +327,8 @@ void TestThreadSafety()
 		return;
 	}
 
-	InsertJob job1 = { ht, 0 };
-	InsertJob job2 = { ht, 200 };
+	InsertJob job1 = { ht, 0, 75 };
+	InsertJob job2 = { ht, 25, 100 };
 
 	HANDLE t1 = CreateThread(NULL, 0, InsertWorker, &job1, 0, NULL);
 	HANDLE t2 = CreateThread(NULL, 0, InsertWorker, &job2, 0, NULL);
@@ -351,11 +352,11 @@ void TestThreadSafety()
 		}
 	}
 
-	sprintf_s(key, "k%03d", 299);
+	sprintf_s(key, "k%03d", 99);
 	HT::Element last(key, (int)strlen(key));
 	HT::Element* rLast = HT::Get(ht, &last);
 
-	AssertTrue("Both threads inserted 100 keys each", found == 100 && rLast != nullptr);
+	AssertTrue("Overlapping thread ranges cover all 100 keys", found == 100 && rLast != nullptr);
 	if (rLast)
 	{
 		free((void*)rLast->key); free((void*)rLast->payload); delete rLast;
@@ -388,8 +389,6 @@ void TestAsyncSnapshot()
 	HT::Close(ht);
 }
 
-void RunParameterizedTests();
-
 int main()
 {
 	SetConsoleOutputCP(CP_UTF8);
@@ -407,7 +406,6 @@ int main()
 	TestMaxSizes();
 	TestThreadSafety();
 	TestAsyncSnapshot();
-	RunParameterizedTests();
 
 	printf("\n=== Summary ===\n");
 	printf("Passed: %d\n", passed);

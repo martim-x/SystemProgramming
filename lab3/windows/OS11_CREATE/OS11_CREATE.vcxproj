@@ -19,6 +19,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
     <ProjectGuid>{48B9F43C-CDE7-4999-8E3D-30A7E09B5AA9}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <RootNamespace>OS11_CREATE</RootNamespace>

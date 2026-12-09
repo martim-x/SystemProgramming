@@ -19,6 +19,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
     <ProjectGuid>{ADFA2213-F9D3-42AA-A50A-D62BC0DED3E8}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <RootNamespace>OS11_HTAPI</RootNamespace>

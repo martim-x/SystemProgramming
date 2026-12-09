@@ -52,82 +52,21 @@ namespace HT
 		int payloadlength;
 	};
 
-	HT_API HTHANDLE* Create
-	(
-		int Capacity,
-		int SecSnapshotInterval,
-		int MaxKeyLength,
-		int MaxPayloadLength,
-		const char FileName[512]
-	);
+	HT_API HTHANDLE* Create(int capacity, int interval, int maxKey, int maxPayload, const char* fileName);
+	HT_API HTHANDLE* Start(const char* fileName);
+	HT_API HTHANDLE* Open(const char* fileName);
+	HT_API BOOL Close(HTHANDLE* storage);
+	HT_API BOOL Snap(HTHANDLE* storage);
+	HT_API BOOL IsRunning(HTHANDLE* storage);
 
-	HT_API HTHANDLE* Open
-	(
-		const char FileName[512]
-	);
+	HT_API BOOL Insert(HTHANDLE* storage, const Element* element);
+	HT_API BOOL Delete(HTHANDLE* storage, const Element* key);
+	HT_API Element* Get(HTHANDLE* storage, const Element* key);
+	HT_API BOOL Update(HTHANDLE* storage, const Element* key, const void* payload, int length);
+	HT_API BOOL Increment32(HTHANDLE* storage, const Element* key,
+	                       std::uint32_t* previous, std::uint32_t* current);
+	HT_API void FreeElement(Element* element);
 
-	HT_API BOOL Snap
-	(
-		const HTHANDLE* hthandle
-	);
-
-	HT_API BOOL Close
-	(
-		const HTHANDLE* hthandle
-	);
-
-	HT_API BOOL Insert
-	(
-		const HTHANDLE* hthandle,
-		const Element* element
-	);
-
-	HT_API BOOL Delete
-	(
-		const HTHANDLE* hthandle,
-		const Element* element
-	);
-
-	HT_API Element* Get
-	(
-		const HTHANDLE* hthandle,
-		const Element* element
-	);
-
-	HT_API BOOL Update
-	(
-		const HTHANDLE* hthandle,
-		const Element* oldelement,
-		const void* newpayload,
-		int newpayloadlength
-	);
-
-	HT_API char* GetLastError
-	(
-		HTHANDLE* ht
-	);
-
-	HT_API void print
-	(
-		const Element* element
-	);
-
-	HT_API HTHANDLE* Start(
-		const char* fileName
-	);
-
-	HT_API BOOL IsRunning(
-		const HTHANDLE* h
-	);
-
-	HT_API void FreeElement(
-		Element* element
-	);
-
-	HT_API BOOL Increment32(
-		const HTHANDLE* h,
-		const Element* key,
-		std::uint32_t* previous,
-		std::uint32_t* current
-	);
-};
+	HT_API char* GetLastError(HTHANDLE* storage);
+	HT_API void print(const Element* element);
+}

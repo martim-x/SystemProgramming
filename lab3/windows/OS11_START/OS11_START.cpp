@@ -9,7 +9,7 @@ int main(int argc, char* argv[])
         return 2;
     }
 
-    auto* storage = HT::Start(argv[1]);
+    HT::HTHANDLE* storage = HT::Start(argv[1]);
     if (!storage) return ReportError();
     PrintStorage("Start", storage);
     std::puts("Press any key to save and stop.");

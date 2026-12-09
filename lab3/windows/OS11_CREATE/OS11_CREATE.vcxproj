@@ -40,8 +40,9 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="..\apps\OS11_CREATE.cpp" />
-    <ClInclude Include="..\apps\StorageConsole.h" />
+    <ClCompile Include="OS11_CREATE.cpp" />
+    <ClCompile Include="..\shared\StorageConsole.cpp" />
+    <ClInclude Include="..\shared\StorageConsole.h" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\OS11_HTAPI\OS11_HTAPI.vcxproj">

@@ -27,9 +27,9 @@ namespace HT
 
         thread_local char lastOpenError[512] = {};
 
-        void Error(const HTHANDLE* h, const char* message)
+        void Error(HTHANDLE* h, const char* message)
         {
-            char* destination = h ? const_cast<HTHANDLE*>(h)->LastErrorMessage : lastOpenError;
+            char* destination = h ? h->LastErrorMessage : lastOpenError;
             std::snprintf(destination, 512, "%s", message);
         }
 
@@ -42,20 +42,20 @@ namespace HT
         class Lock
         {
         public:
-            explicit Lock(const HTHANDLE* h) : mutex(h->Mutex),
+            explicit Lock(HTHANDLE* h) : mutex(h->Mutex),
                 status(WaitForSingleObject(mutex, INFINITE))
             {
-                if (!*this)
+                if (!acquired())
                     Error(h, "Could not acquire the storage mutex");
             }
 
             ~Lock()
             {
-                if (*this)
+                if (acquired())
                     ReleaseMutex(mutex);
             }
 
-            explicit operator bool() const
+            bool acquired() const
             {
                 return status == WAIT_OBJECT_0 || status == WAIT_ABANDONED;
             }
@@ -105,7 +105,7 @@ namespace HT
 
         int HashFunction(const void* key, int keylength, int capacity)
         {
-            const auto* bytes = static_cast<const unsigned char*>(key);
+            const unsigned char* bytes = static_cast<const unsigned char*>(key);
             unsigned int hash = 5381;
             for (int i = 0; i < keylength; ++i)
                 hash = hash * 33 + bytes[i];
@@ -147,11 +147,8 @@ namespace HT
             std::memcpy(KeyLengthAddress(h, slot) + sizeof(int), &length, sizeof(length));
         }
 
-        bool Running(const HTHANDLE* h)
+        bool OwnerIsRunning(const HTHANDLE* h)
         {
-            if (h->File != INVALID_HANDLE_VALUE)
-                return true;
-
             HANDLE ready = OpenEventW(SYNCHRONIZE, FALSE, h->ReadyName);
             if (!ready)
                 return false;
@@ -159,9 +156,9 @@ namespace HT
             return true;
         }
 
-        bool RequireRunning(const HTHANDLE* h)
+        bool RequireRunning(HTHANDLE* h)
         {
-            if (Running(h))
+            if (h->File != INVALID_HANDLE_VALUE || OwnerIsRunning(h))
                 return true;
             Error(h, "Storage is not running");
             return false;
@@ -169,9 +166,9 @@ namespace HT
 
         bool Snapshot(HTHANDLE* h)
         {
-            auto* header = static_cast<DiskHeader*>(h->Addr);
-            const auto previous = header->lastSnapshot;
-            const auto now = std::time(nullptr);
+            DiskHeader* header = static_cast<DiskHeader*>(h->Addr);
+            const std::int64_t previous = header->lastSnapshot;
+            const time_t now = std::time(nullptr);
             header->lastSnapshot = now;
             if (!FlushViewOfFile(h->Addr, 0) || !FlushFileBuffers(h->File))
             {
@@ -185,12 +182,12 @@ namespace HT
 
         DWORD WINAPI SnapshotThread(LPVOID parameter)
         {
-            auto* h = static_cast<HTHANDLE*>(parameter);
+            HTHANDLE* h = static_cast<HTHANDLE*>(parameter);
             const DWORD interval = static_cast<DWORD>(h->SecSnapshotInterval) * 1000;
             while (WaitForSingleObject(h->StopEvent, interval) == WAIT_TIMEOUT)
             {
                 Lock lock(h);
-                if (lock && !Snapshot(h))
+                if (lock.acquired() && !Snapshot(h))
                     std::fprintf(stderr, "Periodic snapshot failed (Win32 %lu)\n",
                                  static_cast<unsigned long>(::GetLastError()));
             }
@@ -218,7 +215,7 @@ namespace HT
                 return nullptr;
             }
 
-            auto h = std::unique_ptr<HTHANDLE>(
+            std::unique_ptr<HTHANDLE> h(
                 new (std::nothrow) HTHANDLE(capacity, interval, maxKey, maxPayload, fileName));
             if (!h)
             {
@@ -267,7 +264,7 @@ namespace HT
             }
 
             Lock lock(h.get());
-            if (!lock)
+            if (!lock.acquired())
             {
                 Error(nullptr, h->LastErrorMessage);
                 return nullptr;
@@ -290,8 +287,8 @@ namespace HT
                 h->lastsnaptime = header.lastSnapshot;
             }
 
-            const auto size = StorageSize(h.get());
-            const auto fileSize = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32)
+            const size_t size = StorageSize(h.get());
+            const std::uint64_t fileSize = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32)
                                   | info.nFileSizeLow;
             if (!size || (mode != Mode::Create && fileSize != size))
             {
@@ -301,16 +298,16 @@ namespace HT
 
             if (client)
             {
-                if (!RequireRunning(h.get()))
+                if (!OwnerIsRunning(h.get()))
                 {
-                    Error(nullptr, h->LastErrorMessage);
+                    Error(nullptr, "Storage is not running");
                     return nullptr;
                 }
                 h->FileMapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, mappingName);
             }
             else
             {
-                const auto mappingSize = static_cast<std::uint64_t>(size);
+                const std::uint64_t mappingSize = static_cast<std::uint64_t>(size);
                 h->FileMapping = CreateFileMappingW(
                     h->File, nullptr, PAGE_READWRITE, static_cast<DWORD>(mappingSize >> 32),
                     static_cast<DWORD>(mappingSize), mode == Mode::Start ? mappingName : nullptr);
@@ -425,55 +422,54 @@ namespace HT
         return OpenStorage(fileName, Mode::Connect);
     }
 
-    BOOL IsRunning(const HTHANDLE* h)
+    BOOL IsRunning(HTHANDLE* h)
     {
         if (!h) return FALSE;
         Lock lock(h);
-        return lock && Running(h);
+        return lock.acquired() && OwnerIsRunning(h);
     }
 
-    BOOL Snap(const HTHANDLE* h)
+    BOOL Snap(HTHANDLE* h)
     {
         if (!h) return FALSE;
         Lock lock(h);
-        if (!lock) return FALSE;
+        if (!lock.acquired()) return FALSE;
         if (h->File == INVALID_HANDLE_VALUE)
         {
             Error(h, "Only the owner can save a snapshot");
             return FALSE;
         }
-        if (Snapshot(const_cast<HTHANDLE*>(h))) return TRUE;
+        if (Snapshot(h)) return TRUE;
         Error(h, "Could not flush the storage file");
         return FALSE;
     }
 
-    BOOL Close(const HTHANDLE* h)
+    BOOL Close(HTHANDLE* h)
     {
         if (!h) return FALSE;
-        auto* owner = const_cast<HTHANDLE*>(h);
-        StopSnapshotThread(owner);
+        StopSnapshotThread(h);
 
         bool saved = true;
-        if (owner->File != INVALID_HANDLE_VALUE)
+        if (h->File != INVALID_HANDLE_VALUE)
         {
-            Lock lock(owner);
-            if (lock && owner->Ready)
+            Lock lock(h);
+            if (lock.acquired() && h->Ready)
             {
-                CloseHandle(owner->Ready);
-                owner->Ready = nullptr;
+                CloseHandle(h->Ready);
+                h->Ready = nullptr;
             }
-            saved = lock && Snapshot(owner);
+            saved = lock.acquired() && Snapshot(h);
         }
-        delete owner;
+        delete h;
         if (!saved) Error(nullptr, "Could not save final snapshot");
         return saved;
     }
 
-    BOOL Insert(const HTHANDLE* h, const Element* element)
+    BOOL Insert(HTHANDLE* h, const Element* element)
     {
         if (!h) return FALSE;
         Lock lock(h);
-        if (!lock || !RequireRunning(h)) return FALSE;
+        if (!lock.acquired() || !RequireRunning(h)) return FALSE;
         if (!ValidKey(h, element) || !ValidPayload(h, element->payload, element->payloadlength))
         {
             Error(h, "Invalid key or payload");
@@ -498,11 +494,11 @@ namespace HT
         return TRUE;
     }
 
-    BOOL Delete(const HTHANDLE* h, const Element* element)
+    BOOL Delete(HTHANDLE* h, const Element* element)
     {
         if (!h) return FALSE;
         Lock lock(h);
-        if (!lock || !RequireRunning(h)) return FALSE;
+        if (!lock.acquired() || !RequireRunning(h)) return FALSE;
         char* slot = ValidKey(h, element) ? Find(h, element) : nullptr;
         if (!slot)
         {
@@ -515,11 +511,11 @@ namespace HT
         return TRUE;
     }
 
-    Element* Get(const HTHANDLE* h, const Element* element)
+    Element* Get(HTHANDLE* h, const Element* element)
     {
         if (!h) return nullptr;
         Lock lock(h);
-        if (!lock || !RequireRunning(h)) return nullptr;
+        if (!lock.acquired() || !RequireRunning(h)) return nullptr;
         char* slot = ValidKey(h, element) ? Find(h, element) : nullptr;
         if (!slot)
         {
@@ -534,7 +530,7 @@ namespace HT
             return nullptr;
         }
 
-        auto* result = new (std::nothrow) Element();
+        Element* result = new (std::nothrow) Element();
         void* key = std::malloc(element->keylength);
         void* payload = std::malloc(length);
         if (!result || !key || !payload)
@@ -560,11 +556,11 @@ namespace HT
         delete element;
     }
 
-    BOOL Update(const HTHANDLE* h, const Element* element, const void* payload, int length)
+    BOOL Update(HTHANDLE* h, const Element* element, const void* payload, int length)
     {
         if (!h) return FALSE;
         Lock lock(h);
-        if (!lock || !RequireRunning(h)) return FALSE;
+        if (!lock.acquired() || !RequireRunning(h)) return FALSE;
         char* slot = ValidKey(h, element) ? Find(h, element) : nullptr;
         if (!slot || !ValidPayload(h, payload, length))
         {
@@ -576,12 +572,12 @@ namespace HT
         return TRUE;
     }
 
-    BOOL Increment32(const HTHANDLE* h, const Element* element,
+    BOOL Increment32(HTHANDLE* h, const Element* element,
                      std::uint32_t* previous, std::uint32_t* current)
     {
         if (!h) return FALSE;
         Lock lock(h);
-        if (!lock || !RequireRunning(h)) return FALSE;
+        if (!lock.acquired() || !RequireRunning(h)) return FALSE;
         char* slot = ValidKey(h, element) ? Find(h, element) : nullptr;
         if (!slot || !previous || !current || h->MaxPayloadLength < static_cast<int>(sizeof(std::uint32_t)) ||
             ReadLength(KeyLengthAddress(h, slot) + sizeof(int)) != sizeof(std::uint32_t))

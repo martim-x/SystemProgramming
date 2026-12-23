@@ -1,16 +1,25 @@
-#include "Worker.h"
+#include "HT.h"
 #include <cstdio>
-
-static void Delete(HT::HTHANDLE* storage, std::uint32_t key)
-{
-    const HT::Element element(&key, sizeof(key));
-    if (HT::Delete(storage, &element))
-        std::printf("DELETE key=%u: OK\n", key);
-    else
-        Worker::LogFailure("DELETE", key, storage);
-}
+#include <cstdlib>
 
 int main(int argc, char* argv[])
 {
-    return Worker::Run(argc, argv, "OS11_03", Delete);
+    if (argc != 2) {
+        puts("Usage: OS11_03 filename");
+        return 1;
+    }
+    HT::HTHANDLE* h = HT::Open(argv[1]);
+    if (!h) {
+        puts("Storage is not running");
+        return 1;
+    }
+    srand(GetCurrentProcessId());
+
+    while (HT::IsRunning(h)) {
+        int key = rand() % 50;
+        HT::Element e{ &key, sizeof(key) };
+        printf("DELETE key=%d: %s\n", key, HT::Delete(h, &e) ? "OK" : "not found");
+        Sleep(1000);
+    }
+    HT::Close(h);
 }

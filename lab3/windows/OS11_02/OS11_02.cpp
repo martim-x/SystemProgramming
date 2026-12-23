@@ -1,17 +1,26 @@
-#include "Worker.h"
+#include "HT.h"
 #include <cstdio>
-
-static void Insert(HT::HTHANDLE* storage, std::uint32_t key)
-{
-    const std::uint32_t value = 0;
-    const HT::Element element(&key, sizeof(key), &value, sizeof(value));
-    if (HT::Insert(storage, &element))
-        std::printf("INSERT key=%u value=%u: OK\n", key, value);
-    else
-        Worker::LogFailure("INSERT", key, storage);
-}
+#include <cstdlib>
 
 int main(int argc, char* argv[])
 {
-    return Worker::Run(argc, argv, "OS11_02", Insert);
+    if (argc != 2) {
+        puts("Usage: OS11_02 filename");
+        return 1;
+    }
+    HT::HTHANDLE* h = HT::Open(argv[1]);
+    if (!h) {
+        puts("Storage is not running");
+        return 1;
+    }
+    srand(GetCurrentProcessId());
+
+    while (HT::IsRunning(h)) {
+        int key = rand() % 50;
+        int value = 0;
+        HT::Element e{ &key, sizeof(key), &value, sizeof(value) };
+        printf("INSERT key=%d: %s\n", key, HT::Insert(h, &e) ? "OK" : "fail");
+        Sleep(1000);
+    }
+    HT::Close(h);
 }

@@ -1,17 +1,32 @@
-#include "Worker.h"
+#include "HT.h"
 #include <cstdio>
-
-static void Increment(HT::HTHANDLE* storage, std::uint32_t key)
-{
-    const HT::Element element(&key, sizeof(key));
-    std::uint32_t previous, current;
-    if (HT::Increment32(storage, &element, &previous, &current))
-        std::printf("UPDATE key=%u: %u -> %u\n", key, previous, current);
-    else
-        Worker::LogFailure("UPDATE", key, storage);
-}
+#include <cstdlib>
 
 int main(int argc, char* argv[])
 {
-    return Worker::Run(argc, argv, "OS11_04", Increment);
+    if (argc != 2) {
+        puts("Usage: OS11_04 filename");
+        return 1;
+    }
+    HT::HTHANDLE* h = HT::Open(argv[1]);
+    if (!h) {
+        puts("Storage is not running");
+        return 1;
+    }
+    srand(GetCurrentProcessId());
+
+    while (HT::IsRunning(h)) {
+        int key = rand() % 50;
+        int value = 0;
+        HT::Element e{ &key, sizeof(key), &value, sizeof(value) };
+        if (HT::Get(h, &e)) {
+            ++value;
+            if (HT::Update(h, &e))
+                printf("UPDATE key=%d value=%d\n", key, value);
+        }
+        else
+            printf("GET key=%d: not found\n", key);
+        Sleep(1000);
+    }
+    HT::Close(h);
 }

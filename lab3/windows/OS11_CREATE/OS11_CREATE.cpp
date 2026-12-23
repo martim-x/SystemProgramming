@@ -1,42 +1,29 @@
-#include "StorageConsole.h"
+#include "HT.h"
+#include <cstdio>
 #include <cstdlib>
-#include <climits>
-
-static bool ReadPositiveInt(const char* text, int& value)
-{
-    if (*text < '0' || *text > '9') return false;
-
-    char* end;
-    long long number = std::strtoll(text, &end, 10);
-    if (*end != '\0' || number < 1 || number > INT_MAX) return false;
-
-    value = static_cast<int>(number);
-    return true;
-}
 
 int main(int argc, char* argv[])
 {
-    if (argc != 6)
-    {
-        std::fputs("Usage: OS11_CREATE filename snapshotinterval capacity maxkeylength maxdatalength\n",
-                   stderr);
-        return 2;
+    if (argc != 6) {
+        puts("Usage: OS11_CREATE filename snapshotinterval capacity maxkeylength maxdatalength");
+        return 1;
+    }
+    int interval = atoi(argv[2]);
+    int capacity = atoi(argv[3]);
+    int max_key = atoi(argv[4]);
+    int max_data = atoi(argv[5]);
+
+    if (interval <= 0 || capacity <= 0 || max_key <= 0 || max_data <= 0) {
+        puts("Parameters must be positive numbers");
+        return 1;
     }
 
-    int interval, capacity, maxKey, maxData;
-    if (!ReadPositiveInt(argv[2], interval) || !ReadPositiveInt(argv[3], capacity) ||
-        !ReadPositiveInt(argv[4], maxKey) || !ReadPositiveInt(argv[5], maxData))
-    {
-        std::fputs("Storage parameters must be positive integers.\n", stderr);
-        return 2;
+    HT::HTHANDLE* h = HT::Create(capacity, interval, max_key, max_data, argv[1]);
+    if (!h || !HT::Close(h)) {
+        printf("Create failed, error %lu\n", GetLastError());
+        return 1;
     }
-
-    HT::HTHANDLE* storage = HT::Create(capacity, interval, maxKey, maxData, argv[1]);
-    if (!storage) return ReportError();
-    if (!HT::Close(storage)) return ReportError();
-
-    std::printf("HT-Storage Created filename=%s, snapshotinterval=%d\n"
-                "capacity=%d, maxkeylength=%d, maxdatalength=%d\n",
-                argv[1], interval, capacity, maxKey, maxData);
-    return 0;
+    printf("HT-Storage Created filename=%s, snapshotinterval=%d\n"
+        "capacity=%d, maxkeylength=%d, maxdatalength=%d\n",
+        argv[1], interval, capacity, max_key, max_data);
 }

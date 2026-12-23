@@ -1,7 +1,9 @@
 #include "HT.h"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <cstring>
 #include <cwchar>
 #include <limits>
@@ -12,17 +14,18 @@ namespace HT
 {
     namespace
     {
-        struct DiskHeader
+        struct HTHeader
         {
             int capacity;
             int interval;
             int maxKey;
             int maxPayload;
             char name[512];
-            std::int64_t lastSnapshot;
+            std::int64_t lastsnaptime;
         };
 
-        static_assert(sizeof(DiskHeader) == 536);
+        static_assert(sizeof(HTHeader) == 536);
+        static_assert(offsetof(HTHeader, lastsnaptime) == 528);
         static_assert(sizeof(int) == 4);
 
         thread_local char lastOpenError[512] = {};
@@ -33,20 +36,21 @@ namespace HT
             std::snprintf(destination, 512, "%s", message);
         }
 
-        void WindowsError(const char* operation)
+        bool WindowsError(const char* operation)
         {
             std::snprintf(lastOpenError, sizeof(lastOpenError), "%s failed (Win32 %lu)",
-                          operation, static_cast<unsigned long>(::GetLastError()));
+                operation, static_cast<unsigned long>(::GetLastError()));
+            return false;
         }
 
         class Lock
         {
         public:
-            explicit Lock(HTHANDLE* h) : mutex(h->Mutex),
+            explicit Lock(HTHANDLE* h, bool opening = false) : mutex(h->Mutex),
                 status(WaitForSingleObject(mutex, INFINITE))
             {
                 if (!acquired())
-                    Error(h, "Could not acquire the storage mutex");
+                    Error(opening ? nullptr : h, "Could not acquire the storage mutex");
             }
 
             ~Lock()
@@ -68,7 +72,15 @@ namespace HT
             DWORD status;
         };
 
-        size_t SlotSize(const HTHANDLE* h)
+        // Тело HT: последовательность элементов переменного для разных файлов размера.
+        using HTBody = unsigned char*;
+
+        HTBody Body(const HTHANDLE* h)
+        {
+            return static_cast<unsigned char*>(h->Addr) + sizeof(HTHeader);
+        }
+
+        size_t ElementSize(const HTHANDLE* h)
         {
             return static_cast<size_t>(h->MaxKeyLength) + h->MaxPayloadLength + 2 * sizeof(int);
         }
@@ -79,24 +91,28 @@ namespace HT
                 h->SecSnapshotInterval > 4294967 || h->MaxKeyLength <= 0 || h->MaxPayloadLength <= 0)
                 return 0;
 
-            const size_t slot = SlotSize(h);
+            const size_t headerSize = sizeof(HTHeader);
+            const size_t elementSize = ElementSize(h);
             if (static_cast<size_t>(h->Capacity) >
-                ((std::numeric_limits<size_t>::max)() - sizeof(DiskHeader)) / slot)
+                ((std::numeric_limits<size_t>::max)() - headerSize) / elementSize)
                 return 0;
-            return sizeof(DiskHeader) + slot * h->Capacity;
+            const size_t bodySize = elementSize * h->Capacity;
+            return headerSize + bodySize;
         }
 
-        char* Slot(const HTHANDLE* h, int index)
+        unsigned char* ElementAt(const HTHANDLE* h, int index)
         {
-            return static_cast<char*>(h->Addr) + sizeof(DiskHeader) + SlotSize(h) * index;
+            HTBody body = Body(h);
+            const size_t elementOffset = ElementSize(h) * index;
+            return body + elementOffset;
         }
 
-        char* KeyLengthAddress(const HTHANDLE* h, char* slot)
+        unsigned char* KeyLengthAddress(const HTHANDLE* h, unsigned char* elementBytes)
         {
-            return slot + static_cast<size_t>(h->MaxKeyLength) + h->MaxPayloadLength;
+            return elementBytes + h->MaxKeyLength + h->MaxPayloadLength;
         }
 
-        int ReadLength(const char* address)
+        int ReadLength(const unsigned char* address)
         {
             int length;
             std::memcpy(&length, address, sizeof(length));
@@ -115,7 +131,7 @@ namespace HT
         bool ValidKey(const HTHANDLE* h, const Element* element)
         {
             return element && element->key && element->keylength > 0 &&
-                   element->keylength <= h->MaxKeyLength;
+                element->keylength <= h->MaxKeyLength;
         }
 
         bool ValidPayload(const HTHANDLE* h, const void* payload, int length)
@@ -123,28 +139,28 @@ namespace HT
             return payload && length > 0 && length <= h->MaxPayloadLength;
         }
 
-        char* Find(const HTHANDLE* h, const Element* key, char** available = nullptr)
+        unsigned char* Find(const HTHANDLE* h, const Element* key, unsigned char** available = nullptr)
         {
             int index = HashFunction(key->key, key->keylength, h->Capacity);
             for (int i = 0; i < h->Capacity; ++i)
             {
-                char* slot = Slot(h, index);
-                const int length = ReadLength(KeyLengthAddress(h, slot));
+                unsigned char* elementBytes = ElementAt(h, index);
+                const int length = ReadLength(KeyLengthAddress(h, elementBytes));
                 if (length <= 0 && available && !*available)
-                    *available = slot;
+                    *available = elementBytes;
                 if (length == 0)
                     break;
-                if (length == key->keylength && std::memcmp(slot, key->key, length) == 0)
-                    return slot;
+                if (length == key->keylength && std::memcmp(elementBytes, key->key, length) == 0)
+                    return elementBytes;
                 index = (index + 1) % h->Capacity;
             }
             return nullptr;
         }
 
-        void WritePayload(const HTHANDLE* h, char* slot, const void* payload, int length)
+        void WritePayload(const HTHANDLE* h, unsigned char* elementBytes, const void* payload, int length)
         {
-            std::memcpy(slot + h->MaxKeyLength, payload, length);
-            std::memcpy(KeyLengthAddress(h, slot) + sizeof(int), &length, sizeof(length));
+            std::memcpy(elementBytes + h->MaxKeyLength, payload, length);
+            std::memcpy(KeyLengthAddress(h, elementBytes) + sizeof(int), &length, sizeof(length));
         }
 
         bool OwnerIsRunning(const HTHANDLE* h)
@@ -166,17 +182,15 @@ namespace HT
 
         bool Snapshot(HTHANDLE* h)
         {
-            DiskHeader* header = static_cast<DiskHeader*>(h->Addr);
-            const std::int64_t previous = header->lastSnapshot;
+            HTHeader* header = static_cast<HTHeader*>(h->Addr);
+            const std::int64_t previous = header->lastsnaptime;
             const time_t now = std::time(nullptr);
-            header->lastSnapshot = now;
+            header->lastsnaptime = now;
             if (!FlushViewOfFile(h->Addr, 0) || !FlushFileBuffers(h->File))
             {
-                header->lastSnapshot = previous;
+                header->lastsnaptime = previous;
                 return false;
             }
-            h->lastsnaptime = now;
-            ++h->snapshotsmade;
             return true;
         }
 
@@ -189,7 +203,7 @@ namespace HT
                 Lock lock(h);
                 if (lock.acquired() && !Snapshot(h))
                     std::fprintf(stderr, "Periodic snapshot failed (Win32 %lu)\n",
-                                 static_cast<unsigned long>(::GetLastError()));
+                        static_cast<unsigned long>(::GetLastError()));
             }
             return 0;
         }
@@ -203,10 +217,8 @@ namespace HT
             h->SnapThread = nullptr;
         }
 
-        enum class Mode { Create, Start, Connect };
-
-        HTHANDLE* OpenStorage(const char* fileName, Mode mode, int capacity = 0,
-                              int interval = 0, int maxKey = 0, int maxPayload = 0)
+        std::unique_ptr<HTHANDLE> NewStorage(const char* fileName, int capacity = 0,
+            int interval = 0, int maxKey = 0, int maxPayload = 0)
         {
             lastOpenError[0] = '\0';
             if (!fileName || !*fileName || std::strlen(fileName) >= 512)
@@ -214,170 +226,108 @@ namespace HT
                 Error(nullptr, "Invalid storage filename");
                 return nullptr;
             }
-
             std::unique_ptr<HTHANDLE> h(
                 new (std::nothrow) HTHANDLE(capacity, interval, maxKey, maxPayload, fileName));
-            if (!h)
-            {
-                Error(nullptr, "Out of memory");
-                return nullptr;
-            }
+            if (!h) Error(nullptr, "Out of memory");
+            return h;
+        }
 
-            if (mode == Mode::Create && !StorageSize(h.get()))
-            {
-                Error(nullptr, "Invalid storage dimensions or snapshot interval");
-                return nullptr;
-            }
-
-            const bool client = mode == Mode::Connect;
-            const DWORD access = client ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE;
-            const DWORD sharing = client ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ;
-            h->File = CreateFileA(fileName, access, sharing, nullptr,
-                                  mode == Mode::Create ? CREATE_NEW : OPEN_EXISTING,
-                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool OpenStorageFile(HTHANDLE* h, DWORD access, DWORD sharing, DWORD disposition,
+            wchar_t (&mappingName)[128])
+        {
+            h->File = CreateFileA(h->FileName, access, sharing, nullptr, disposition,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
             if (h->File == INVALID_HANDLE_VALUE)
-            {
-                WindowsError("CreateFile");
-                return nullptr;
-            }
+                return WindowsError("CreateFile");
 
             BY_HANDLE_FILE_INFORMATION info{};
             if (!GetFileInformationByHandle(h->File, &info))
-            {
-                WindowsError("GetFileInformationByHandle");
-                return nullptr;
-            }
+                return WindowsError("GetFileInformationByHandle");
 
-            wchar_t mutexName[128], mappingName[128];
+            wchar_t mutexName[128];
             std::swprintf(mutexName, 128, L"Local\\OS11_%08lX_%08lX_%08lX_mutex",
-                          info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
+                info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
             std::swprintf(mappingName, 128, L"Local\\OS11_%08lX_%08lX_%08lX_mapping",
-                          info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
+                info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
             std::swprintf(h->ReadyName, 128, L"Local\\OS11_%08lX_%08lX_%08lX_ready",
-                          info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
+                info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
 
             h->Mutex = CreateMutexW(nullptr, FALSE, mutexName);
-            if (!h->Mutex)
-            {
-                WindowsError("CreateMutex");
-                return nullptr;
-            }
+            if (!h->Mutex) WindowsError("CreateMutex");
+            return h->Mutex != nullptr;
+        }
 
-            Lock lock(h.get());
-            if (!lock.acquired())
+        size_t ReadHeader(HTHANDLE* h)
+        {
+            HTHeader header{};
+            DWORD bytesRead = 0;
+            if (!ReadFile(h->File, &header, sizeof(header), &bytesRead, nullptr) ||
+                bytesRead != sizeof(header))
             {
-                Error(nullptr, h->LastErrorMessage);
-                return nullptr;
+                Error(nullptr, "Cannot read storage header");
+                return 0;
             }
+            h->Capacity = header.capacity;
+            h->SecSnapshotInterval = header.interval;
+            h->MaxKeyLength = header.maxKey;
+            h->MaxPayloadLength = header.maxPayload;
 
-            DiskHeader header{};
-            if (mode != Mode::Create)
-            {
-                DWORD bytesRead = 0;
-                if (!ReadFile(h->File, &header, sizeof(header), &bytesRead, nullptr) ||
-                    bytesRead != sizeof(header))
-                {
-                    Error(nullptr, "Cannot read storage header");
-                    return nullptr;
-                }
-                h->Capacity = header.capacity;
-                h->SecSnapshotInterval = header.interval;
-                h->MaxKeyLength = header.maxKey;
-                h->MaxPayloadLength = header.maxPayload;
-                h->lastsnaptime = header.lastSnapshot;
-            }
-
-            const size_t size = StorageSize(h.get());
-            const std::uint64_t fileSize = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32)
-                                  | info.nFileSizeLow;
-            if (!size || (mode != Mode::Create && fileSize != size))
+            const size_t size = StorageSize(h);
+            LARGE_INTEGER fileSize{};
+            if (!size || !GetFileSizeEx(h->File, &fileSize) ||
+                static_cast<std::uint64_t>(fileSize.QuadPart) != size)
             {
                 Error(nullptr, "Invalid storage size or header");
-                return nullptr;
+                return 0;
             }
+            return size;
+        }
 
-            if (client)
-            {
-                if (!OwnerIsRunning(h.get()))
-                {
-                    Error(nullptr, "Storage is not running");
-                    return nullptr;
-                }
-                h->FileMapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, mappingName);
-            }
-            else
-            {
-                const std::uint64_t mappingSize = static_cast<std::uint64_t>(size);
-                h->FileMapping = CreateFileMappingW(
-                    h->File, nullptr, PAGE_READWRITE, static_cast<DWORD>(mappingSize >> 32),
-                    static_cast<DWORD>(mappingSize), mode == Mode::Start ? mappingName : nullptr);
-                if (mode == Mode::Start && h->FileMapping && ::GetLastError() == ERROR_ALREADY_EXISTS)
-                {
-                    Error(nullptr, "Previous clients still hold the storage mapping");
-                    return nullptr;
-                }
-            }
-
-            if (!h->FileMapping)
-            {
-                WindowsError(client ? "OpenFileMapping" : "CreateFileMapping");
-                return nullptr;
-            }
+        bool MapStorage(HTHANDLE* h, size_t size)
+        {
             h->Addr = MapViewOfFile(h->FileMapping, FILE_MAP_WRITE, 0, 0, size);
-            if (!h->Addr)
-            {
-                WindowsError("MapViewOfFile");
-                return nullptr;
-            }
+            if (!h->Addr) WindowsError("MapViewOfFile");
+            return h->Addr != nullptr;
+        }
 
-            if (mode == Mode::Create)
+        bool CreateMapping(HTHANDLE* h, size_t size, const wchar_t* name)
+        {
+            const std::uint64_t bytes = size;
+            h->FileMapping = CreateFileMappingW(h->File, nullptr, PAGE_READWRITE,
+                static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes), name);
+            if (!h->FileMapping)
+                return WindowsError("CreateFileMapping");
+            if (name && ::GetLastError() == ERROR_ALREADY_EXISTS)
             {
-                header = { capacity, interval, maxKey, maxPayload, {}, 0 };
-                std::memcpy(header.name, fileName, std::strlen(fileName) + 1);
-                std::memcpy(h->Addr, &header, sizeof(header));
-                std::memset(static_cast<char*>(h->Addr) + sizeof(header), 0, size - sizeof(header));
+                Error(nullptr, "Previous clients still hold the storage mapping");
+                return false;
             }
+            return MapStorage(h, size);
+        }
 
-            if (client)
-            {
-                CloseHandle(h->File);
-                h->File = INVALID_HANDLE_VALUE;
-            }
-
-            if (mode == Mode::Start)
-            {
-                h->StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                if (!h->StopEvent)
-                {
-                    WindowsError("CreateEvent (stop)");
-                    return nullptr;
-                }
-                h->Ready = CreateEventW(nullptr, TRUE, TRUE, h->ReadyName);
-                if (!h->Ready)
-                {
-                    WindowsError("CreateEvent (ready)");
-                    return nullptr;
-                }
-                h->SnapThread = CreateThread(nullptr, 0, SnapshotThread, h.get(), 0, nullptr);
-                if (!h->SnapThread)
-                {
-                    WindowsError("CreateThread");
-                    return nullptr;
-                }
-            }
-            return h.release();
+        bool PublishStorage(HTHANDLE* h)
+        {
+            h->StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!h->StopEvent)
+                return WindowsError("CreateEvent (stop)");
+            h->Ready = CreateEventW(nullptr, TRUE, TRUE, h->ReadyName);
+            if (!h->Ready)
+                return WindowsError("CreateEvent (ready)");
+            h->SnapThread = CreateThread(nullptr, 0, SnapshotThread, h, 0, nullptr);
+            if (!h->SnapThread) WindowsError("CreateThread");
+            return h->SnapThread != nullptr;
         }
     }
 
     HTHANDLE::HTHANDLE() : HTHANDLE(0, 0, 0, 0, "")
-    {}
+    {
+    }
 
     HTHANDLE::HTHANDLE(int capacity, int interval, int maxKey, int maxPayload, const char* name)
         : Capacity(capacity), SecSnapshotInterval(interval), MaxKeyLength(maxKey),
-          MaxPayloadLength(maxPayload), FileName{}, File(INVALID_HANDLE_VALUE),
-          FileMapping(nullptr), Addr(nullptr), LastErrorMessage{}, lastsnaptime(0),
-          Mutex(nullptr), Ready(nullptr), SnapThread(nullptr), StopEvent(nullptr),
-          snapshotsmade(0), ReadyName{}
+        MaxPayloadLength(maxPayload), FileName{}, File(INVALID_HANDLE_VALUE),
+        FileMapping(nullptr), Addr(nullptr), LastErrorMessage{},
+        Mutex(nullptr), Ready(nullptr), SnapThread(nullptr), StopEvent(nullptr), ReadyName{}
     {
         std::snprintf(FileName, sizeof(FileName), "%s", name ? name : "");
     }
@@ -394,32 +344,86 @@ namespace HT
     }
 
     Element::Element() : Element(nullptr, 0)
-    {}
+    {
+    }
 
     Element::Element(const void* key, int length) : Element(key, length, nullptr, 0)
-    {}
+    {
+    }
 
     Element::Element(const void* key, int keyLength, const void* payload, int payloadLength)
         : key(key), keylength(keyLength), payload(payload), payloadlength(payloadLength)
-    {}
+    {
+    }
 
     Element::Element(Element* old, const void* payload, int length)
         : Element(old->key, old->keylength, payload, length)
-    {}
+    {
+    }
 
     HTHANDLE* Create(int capacity, int interval, int maxKey, int maxPayload, const char* fileName)
     {
-        return OpenStorage(fileName, Mode::Create, capacity, interval, maxKey, maxPayload);
+        auto h = NewStorage(fileName, capacity, interval, maxKey, maxPayload);
+        if (!h) return nullptr;
+        const size_t size = StorageSize(h.get());
+        if (!size)
+        {
+            Error(nullptr, "Invalid storage dimensions or snapshot interval");
+            return nullptr;
+        }
+        wchar_t mappingName[128];
+        if (!OpenStorageFile(h.get(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, CREATE_NEW, mappingName))
+            return nullptr;
+        Lock lock(h.get(), true);
+        if (!lock.acquired()) return nullptr;
+        if (!CreateMapping(h.get(), size, nullptr)) return nullptr;
+
+        HTHeader header{ capacity, interval, maxKey, maxPayload, {}, 0 };
+        std::memcpy(header.name, h->FileName, std::strlen(h->FileName) + 1);
+        std::memcpy(h->Addr, &header, sizeof(header));
+        std::memset(Body(h.get()), 0, size - sizeof(header));
+        return h.release();
     }
 
     HTHANDLE* Start(const char* fileName)
     {
-        return OpenStorage(fileName, Mode::Start);
+        auto h = NewStorage(fileName);
+        wchar_t mappingName[128];
+        if (!h || !OpenStorageFile(h.get(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, OPEN_EXISTING, mappingName))
+            return nullptr;
+        Lock lock(h.get(), true);
+        if (!lock.acquired()) return nullptr;
+        const size_t size = ReadHeader(h.get());
+        if (!size || !CreateMapping(h.get(), size, mappingName) || !PublishStorage(h.get()))
+            return nullptr;
+        return h.release();
     }
 
     HTHANDLE* Open(const char* fileName)
     {
-        return OpenStorage(fileName, Mode::Connect);
+        auto h = NewStorage(fileName);
+        wchar_t mappingName[128];
+        if (!h || !OpenStorageFile(h.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, mappingName))
+            return nullptr;
+        Lock lock(h.get(), true);
+        if (!lock.acquired()) return nullptr;
+        if (!OwnerIsRunning(h.get()))
+        {
+            Error(nullptr, "Storage is not running");
+            return nullptr;
+        }
+        const size_t size = ReadHeader(h.get());
+        if (!size) return nullptr;
+        h->FileMapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, mappingName);
+        if (!h->FileMapping)
+        {
+            WindowsError("OpenFileMapping");
+            return nullptr;
+        }
+        if (!MapStorage(h.get(), size)) return nullptr;
+        CloseHandle(h->File);
+        h->File = INVALID_HANDLE_VALUE;
+        return h.release();
     }
 
     BOOL IsRunning(HTHANDLE* h)
@@ -476,7 +480,7 @@ namespace HT
             return FALSE;
         }
 
-        char* available = nullptr;
+        unsigned char* available = nullptr;
         if (Find(h, element, &available))
         {
             Error(h, "Key already exists");
@@ -499,15 +503,15 @@ namespace HT
         if (!h) return FALSE;
         Lock lock(h);
         if (!lock.acquired() || !RequireRunning(h)) return FALSE;
-        char* slot = ValidKey(h, element) ? Find(h, element) : nullptr;
-        if (!slot)
+        unsigned char* elementBytes = ValidKey(h, element) ? Find(h, element) : nullptr;
+        if (!elementBytes)
         {
             Error(h, "Key not found or invalid");
             return FALSE;
         }
 
         const int deleted = -1;
-        std::memcpy(KeyLengthAddress(h, slot), &deleted, sizeof(deleted));
+        std::memcpy(KeyLengthAddress(h, elementBytes), &deleted, sizeof(deleted));
         return TRUE;
     }
 
@@ -516,14 +520,14 @@ namespace HT
         if (!h) return nullptr;
         Lock lock(h);
         if (!lock.acquired() || !RequireRunning(h)) return nullptr;
-        char* slot = ValidKey(h, element) ? Find(h, element) : nullptr;
-        if (!slot)
+        unsigned char* elementBytes = ValidKey(h, element) ? Find(h, element) : nullptr;
+        if (!elementBytes)
         {
             Error(h, "Key not found or invalid");
             return nullptr;
         }
 
-        const int length = ReadLength(KeyLengthAddress(h, slot) + sizeof(int));
+        const int length = ReadLength(KeyLengthAddress(h, elementBytes) + sizeof(int));
         if (length <= 0 || length > h->MaxPayloadLength)
         {
             Error(h, "Invalid stored payload length");
@@ -542,8 +546,8 @@ namespace HT
             return nullptr;
         }
 
-        std::memcpy(key, slot, element->keylength);
-        std::memcpy(payload, slot + h->MaxKeyLength, length);
+        std::memcpy(key, elementBytes, element->keylength);
+        std::memcpy(payload, elementBytes + h->MaxKeyLength, length);
         *result = Element(key, element->keylength, payload, length);
         return result;
     }
@@ -561,35 +565,36 @@ namespace HT
         if (!h) return FALSE;
         Lock lock(h);
         if (!lock.acquired() || !RequireRunning(h)) return FALSE;
-        char* slot = ValidKey(h, element) ? Find(h, element) : nullptr;
-        if (!slot || !ValidPayload(h, payload, length))
+        unsigned char* elementBytes = ValidKey(h, element) ? Find(h, element) : nullptr;
+        if (!elementBytes || !ValidPayload(h, payload, length))
         {
             Error(h, "Key not found or invalid payload");
             return FALSE;
         }
 
-        WritePayload(h, slot, payload, length);
+        WritePayload(h, elementBytes, payload, length);
         return TRUE;
     }
 
-    BOOL Increment32(HTHANDLE* h, const Element* element,
-                     std::uint32_t* previous, std::uint32_t* current)
+    BOOL Increment32(HTHANDLE* h, const Element* key,
+        std::uint32_t* previous, std::uint32_t* current)
     {
         if (!h) return FALSE;
         Lock lock(h);
         if (!lock.acquired() || !RequireRunning(h)) return FALSE;
-        char* slot = ValidKey(h, element) ? Find(h, element) : nullptr;
-        if (!slot || !previous || !current || h->MaxPayloadLength < static_cast<int>(sizeof(std::uint32_t)) ||
-            ReadLength(KeyLengthAddress(h, slot) + sizeof(int)) != sizeof(std::uint32_t))
+        unsigned char* elementBytes = ValidKey(h, key) ? Find(h, key) : nullptr;
+        const int valueSize = sizeof(std::uint32_t);
+        if (!elementBytes || !previous || !current || h->MaxPayloadLength < valueSize ||
+            ReadLength(KeyLengthAddress(h, elementBytes) + sizeof(int)) != valueSize)
         {
             Error(h, "Key not found or payload is not a 32-bit value");
             return FALSE;
         }
 
         std::uint32_t oldValue;
-        std::memcpy(&oldValue, slot + h->MaxKeyLength, sizeof(oldValue));
+        std::memcpy(&oldValue, elementBytes + h->MaxKeyLength, valueSize);
         const std::uint32_t newValue = oldValue + 1;
-        WritePayload(h, slot, &newValue, sizeof(newValue));
+        WritePayload(h, elementBytes, &newValue, valueSize);
         *previous = oldValue;
         *current = newValue;
         return TRUE;
